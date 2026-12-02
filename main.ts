@@ -168,6 +168,10 @@ function pendingBackupBuy(): boolean {
 
 // ---------------------------------------------------------------- fills
 function processFills(state: BarsState, batch: Batch): void {
+  // Bar INDEX of the batch carrying these fills. decided_bar is a ms
+  // timestamp (contracts/bars-protocol.ts: "t of the batch the order was
+  // decided on"), NOT a bar index — never store it in a bar-index field.
+  const bar = state.seq - state.warmupBars;
   for (const f of batch.fills) {
     const a = asset(f.symbol);
     pending.delete(f.client_id);
@@ -182,9 +186,9 @@ function processFills(state: BarsState, batch: Batch): void {
       if (a.ref === null) a.ref = price;
       a.coreQty += qty;
     } else if (kind === 'L') {
-      // Ladder buy rung: rest is "<sym>-L<rung>-<bar>".
+      // Ladder buy rung: rest is "<sym>-<rung>-<bar>", e.g. "NVDAX-1-642".
       const seg = rest.split('-');
-      const rung = Number(seg[1].slice(1));
+      const rung = Number(seg[1]);
       a.lots.push({
         id: rest,
         sym: f.symbol,
@@ -192,9 +196,9 @@ function processFills(state: BarsState, batch: Batch): void {
         qty,
         buyPrice: price,
         buyNotional: BigInt(f.notional_quote_units),
-        bar: f.decided_bar,
+        bar,
       });
-      a.lastBuyRungBar[rung] = f.decided_bar;
+      a.lastBuyRungBar[rung] = bar;
     } else if (kind === 'S') {
       // Ladder lot sell: rest is "<lotId>-<sellBar>"; lotId is 3 segments.
       const seg = rest.split('-');
@@ -213,14 +217,14 @@ function processFills(state: BarsState, batch: Batch): void {
       const rung = Number(seg[1]);
       a.coreQty -= qty;
       a.buyback = { price, rung };
-      a.lastTrimBar[rung] = f.decided_bar;
+      a.lastTrimBar[rung] = bar;
     } else if (kind === 'B') {
       // Buyback buy restores core.
       a.coreQty += qty;
       a.buyback = null;
     } else if (kind === 'K') {
-      backupLot = { qty, bar: f.decided_bar };
-      backupSellBar = f.decided_bar + 30;
+      backupLot = { qty, bar };
+      backupSellBar = bar + 30;
     } else if (kind === 'J') {
       backupLot = null;
       backupSellBar = -1;
@@ -230,7 +234,7 @@ function processFills(state: BarsState, batch: Batch): void {
       a.ref = null;
       const firstStop = !a.stopUsed;
       a.stopUsed = true;
-      a.pausedUntil = f.decided_bar + ASSET_PAUSE;
+      a.pausedUntil = bar + ASSET_PAUSE;
       a.legStart = a.pausedUntil;
       a.legBps = REBUILD_LEG_BPS;
       a.legsDone = 0;
@@ -238,7 +242,7 @@ function processFills(state: BarsState, batch: Batch): void {
       // A partial fill leaves a residual position: keep retrying until flat.
       a.stopRetry = (state.positions.get(f.symbol)?.qty ?? 0n) > 0n;
       if (firstStop) assetStops += 1;
-      console.error(`[C astop ${f.symbol} bar=${f.decided_bar} rebuild@${a.legStart}]`);
+      console.error(`[C astop ${f.symbol} bar=${bar} rebuild@${a.legStart}]`);
     } else if (kind === 'G') {
       clearAsset(a);
       a.ref = null;
