@@ -46,14 +46,15 @@ const MAX_INVESTED_BPS = 8500; // never more than 85% invested
 const MAX_WEIGHT_BPS = 5000; // never more than 50% of equity in one asset
 const CORE_SLIP = 40;
 const LADDER_SLIP = 30;
-const STOP_SLIP = 60;
+const STOP_SLIP = 150;
+const BACKUP_SLIP = 100;
 const RUNG_PAUSE = 5;
 const ASSET_PAUSE = 180;
 const ACCT_PAUSE = 240;
 const MAX_BUY_RUNG = 4;
 const MAX_TRIM_RUNG = 3;
 const BUY_CUTOFF_BAR = 1410; // no new buys after this bar
-const BACKUP_BARS: number[] = [600, 1000];
+const BACKUP_BARS: number[] = [600, 700, 800, 900, 1000, 1100, 1200, 1300];
 const BACKUP_MIN_TRADES = 26;
 const ONE_USDC = 1_000_000n;
 const PRICE_QTY_SCALE = 1_000_000_000n; // 10^(qty_scale + price_scale - quote_scale)
@@ -100,6 +101,7 @@ interface AssetState {
   buyback: { price: bigint; rung: number } | null;
   pausedUntil: number;
   stopUsed: boolean;
+  stopRetry: boolean;
   legStart: number;
   legBps: number;
   legsDone: number;
@@ -131,6 +133,7 @@ function newAsset(): AssetState {
     buyback: null,
     pausedUntil: -1,
     stopUsed: false,
+    stopRetry: false,
     legStart: 0,
     legBps: CORE_LEG_BPS,
     legsDone: 0,
@@ -225,13 +228,16 @@ function processFills(state: BarsState, batch: Batch): void {
       // Asset stop fill: pause, then rebuild core at half size (once per asset).
       clearAsset(a);
       a.ref = null;
+      const firstStop = !a.stopUsed;
       a.stopUsed = true;
       a.pausedUntil = f.decided_bar + ASSET_PAUSE;
       a.legStart = a.pausedUntil;
       a.legBps = REBUILD_LEG_BPS;
       a.legsDone = 0;
       a.legsActive = true;
-      assetStops += 1;
+      // A partial fill leaves a residual position: keep retrying until flat.
+      a.stopRetry = (state.positions.get(f.symbol)?.qty ?? 0n) > 0n;
+      if (firstStop) assetStops += 1;
       console.error(`[C astop ${f.symbol} bar=${f.decided_bar} rebuild@${a.legStart}]`);
     } else if (kind === 'G') {
       clearAsset(a);
@@ -272,17 +278,69 @@ function onBatch(state: BarsState, batch: Batch): OrderInput[] {
       `[C bar=${bar} eq=$${usd(state.equity)} cash=$${usd(state.cash)} trades=${trades} rt=${roundTrips} stops=A${assetStops}/G${accountStops}]`,
     );
   }
-  if (accountFlat) return [];
-  if (bar >= 1439) return [];
+  // --- trade-count back-up (QQQX only): fires regardless of risk state —
+  // asset pause, account pause, after going flat, or at the 85% exposure
+  // cap. Only cash for the $5 lot is required, and only FILLED trades count
+  // toward the 26-trade trigger (a rejected order never counts).
+  const backupOrders: OrderInput[] = [];
+  if (backupLot !== null && bar >= backupSellBar) {
+    backupOrders.push({
+      side: 'sell',
+      symbol: 'QQQX',
+      qty: backupLot.qty,
+      max_slippage_bps: BACKUP_SLIP,
+      client_id: `J-QQQX-${bar}`,
+    });
+    pending.set(`J-QQQX-${bar}`, { kind: 'J', sym: 'QQQX', rung: 0 });
+  } else if (
+    backupLot === null &&
+    backupSellBar < 0 &&
+    BACKUP_BARS.includes(bar) &&
+    trades < BACKUP_MIN_TRADES &&
+    !pendingBackupBuy() &&
+    bar <= BUY_CUTOFF_BAR &&
+    state.cash >= BACKUP_NOTIONAL
+  ) {
+    backupOrders.push({
+      side: 'buy',
+      symbol: 'QQQX',
+      notional_quote_units: BACKUP_NOTIONAL,
+      max_slippage_bps: BACKUP_SLIP,
+      client_id: `K-QQQX-${bar}`,
+    });
+    pending.set(`K-QQQX-${bar}`, { kind: 'K', sym: 'QQQX', rung: 0 });
+  }
+  if (accountFlat) return backupOrders;
+  if (bar >= 1439) return backupOrders;
 
   // --- account stop pause: wait out the pause, then judge the re-entry once.
   if (accountActive) {
-    if (bar < accountPausedUntil) return [];
+    // Retry any account-stop sell that was rejected or partially filled:
+    // re-send every bar until every position is flat; the pause clock is
+    // untouched, so the re-entry judgement still runs on schedule.
+    const stopRetryOrders: OrderInput[] = [];
+    for (const sym of SYMS) {
+      const qty = state.positions.get(sym)?.qty ?? 0n;
+      if (qty > 0n) {
+        stopRetryOrders.push({
+          side: 'sell',
+          symbol: sym,
+          qty,
+          max_slippage_bps: STOP_SLIP,
+          client_id: `G-${sym}-${bar}`,
+        });
+      }
+    }
+    if (stopRetryOrders.length > 0) {
+      for (const o of stopRetryOrders) pending.set(o.client_id, { kind: 'G', sym: o.symbol, rung: 0 });
+      return [...stopRetryOrders, ...backupOrders];
+    }
+    if (bar < accountPausedUntil) return backupOrders;
     accountActive = false;
     if (accountStops >= 2 || accountReentered) {
       accountFlat = true;
       console.error(`[C flat bar=${bar} (second account stop / no re-entry left)]`);
-      return [];
+      return backupOrders;
     }
     let sum = 0n;
     let n = 0;
@@ -309,7 +367,7 @@ function onBatch(state: BarsState, batch: Batch): OrderInput[] {
     } else {
       accountFlat = true;
       console.error(`[C flat bar=${bar} (basket below +0.5% after pause)]`);
-      return [];
+      return backupOrders;
     }
   }
 
@@ -338,7 +396,7 @@ function onBatch(state: BarsState, batch: Batch): OrderInput[] {
       pending.set(`G-${sym}-${bar}`, { kind: 'G', sym, rung: 0 });
     }
     console.error(`[C gstop bar=${bar} eq=$${usd(state.equity)} peak=$${usd(peak)}]`);
-    return orders;
+    return [...orders, ...backupOrders];
   }
 
   const orders: OrderInput[] = [];
@@ -349,8 +407,25 @@ function onBatch(state: BarsState, batch: Batch): OrderInput[] {
     const a = asset(sym);
     const close = state.close(sym);
     if (close === null) continue;
-    if (bar < a.pausedUntil) continue;
     const posQty = state.positions.get(sym)?.qty ?? 0n;
+    // --- stop retry: a rejected or partially filled asset stop is re-sent
+    // every bar until the position is flat, whatever the price or pause.
+    if (a.stopRetry && !pendingStop(sym)) {
+      if (posQty > 0n) {
+        orders.push({
+          side: 'sell',
+          symbol: sym,
+          qty: posQty,
+          max_slippage_bps: STOP_SLIP,
+          client_id: `A-${sym}-${bar}`,
+        });
+        pending.set(`A-${sym}-${bar}`, { kind: 'A', sym, rung: 0 });
+      } else {
+        a.stopRetry = false;
+      }
+      continue;
+    }
+    if (bar < a.pausedUntil) continue;
     const step = STEP_BPS[sym] ?? 0;
     const stopStep = STOP_STEP_BPS[sym] ?? 80;
     const stopBps = (STOP_MULT_TENTHS * stopStep) / 10;
@@ -366,6 +441,7 @@ function onBatch(state: BarsState, batch: Batch): OrderInput[] {
           client_id: `A-${sym}-${bar}`,
         });
         pending.set(`A-${sym}-${bar}`, { kind: 'A', sym, rung: 0 });
+        a.stopRetry = true;
       } else {
         // Nothing to sell: record the stop now so the asset is not skipped
         // forever by a stop condition that can never clear on its own.
@@ -484,40 +560,8 @@ function onBatch(state: BarsState, batch: Batch): OrderInput[] {
         }
       }
     }
-
-    // --- trade-count back-up (QQQX only).
-    if (sym === 'QQQX') {
-      if (backupLot !== null && bar >= backupSellBar) {
-        orders.push({
-          side: 'sell',
-          symbol: sym,
-          qty: backupLot.qty,
-          max_slippage_bps: LADDER_SLIP,
-          client_id: `J-QQQX-${bar}`,
-        });
-        pending.set(`J-QQQX-${bar}`, { kind: 'J', sym, rung: 0 });
-      } else if (
-        backupLot === null &&
-        backupSellBar < 0 &&
-        BACKUP_BARS.includes(bar) &&
-        trades < BACKUP_MIN_TRADES &&
-        !pendingBackupBuy() &&
-        bar <= BUY_CUTOFF_BAR &&
-        buyOk(state, sym, BACKUP_NOTIONAL, plannedBuys, invested)
-      ) {
-        orders.push({
-          side: 'buy',
-          symbol: sym,
-          notional_quote_units: BACKUP_NOTIONAL,
-          max_slippage_bps: LADDER_SLIP,
-          client_id: `K-QQQX-${bar}`,
-        });
-        pending.set(`K-QQQX-${bar}`, { kind: 'K', sym, rung: 0 });
-        plannedBuys += BACKUP_NOTIONAL;
-      }
-    }
   }
-  return orders;
+  return [...orders, ...backupOrders];
 }
 
 function onHello(state: BarsState): void {
